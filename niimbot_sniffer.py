@@ -25,9 +25,17 @@ Niimbot frame format (from niimbluelib, packets/packet.ts):
 
 USAGE
 -----
-Live capture (Windows, elevated shell), piping directly into this script:
+Live capture (Windows, elevated shell). The script launches USBPcapCMD.exe
+internally, so no manual piping is required:
 
-    "C:\\Program Files\\USBPcap\\USBPcapCMD.exe" -d "\\\\.\\USBPcap1" -A -o - | python -u niimbot_sniffer.py
+    python niimbot_sniffer.py --live
+    python niimbot_sniffer.py --live --device 1
+    python niimbot_sniffer.py --live --device "\\\\.\\USBPcap1"
+
+List available USBPcap devices (just runs USBPcapCMD.exe and shows its
+device list, then exits):
+
+    python niimbot_sniffer.py --list-devices
 
 Parsing an already-captured file:
 
@@ -42,17 +50,29 @@ summary line instead of dumping every row:
 
     python niimbot_sniffer.py -f capture.pcap --truncate-print
 
+Saving a copy of the raw captured pcap bytes and/or the decoded text log
+while still watching live (works the same with -f):
+
+    python niimbot_sniffer.py --live --save-pcap out.pcap --save-decoded out.log
+
 Edit the DISALLOWED_COMMANDS list below to make an exclusion filter the
 permanent default; leave it empty ([]) to show every captured command.
 Edit TRUNCATE_PRINT_COMMANDS / TRUNCATE_PRINT_PACKETS to change what counts
 as "print data" for the --truncate-print collapsing feature.
+Edit USBPCAP_CMD_DEFAULT_PATH below if USBPcapCMD.exe lives somewhere other
+than the standard install location.
 """
 
 import sys
 import struct
 import argparse
 import io
+import subprocess
+import threading
 from typing import Optional, Dict, List, Tuple
+
+# Default location of USBPcapCMD.exe (override with --usbpcap-exe).
+USBPCAP_CMD_DEFAULT_PATH = r"C:\Program Files\USBPcap\USBPcapCMD.exe"
 
 # ============================================================================
 # 1. Niimbot Command ID tables (mirrors commands.ts)
@@ -231,6 +251,93 @@ LINKTYPE_USBPCAP = 249
 #   u32 dataLength
 USBPCAP_HDR_FIXED_FMT = "<H Q I H B H H B B I"
 USBPCAP_HDR_FIXED_LEN = struct.calcsize(USBPCAP_HDR_FIXED_FMT)  # 27 bytes
+
+
+class TeeStream:
+    """Wraps a readable stream and copies every byte read from it into a
+    second file object (e.g. to save a copy of the raw captured pcap data
+    to disk while it's simultaneously being parsed live)."""
+
+    def __init__(self, stream: io.BufferedIOBase, tee_file):
+        self.stream = stream
+        self.tee_file = tee_file
+
+    def read(self, n: int = -1) -> bytes:
+        data = self.stream.read(n)
+        if data:
+            self.tee_file.write(data)
+            self.tee_file.flush()
+        return data
+
+    def close(self) -> None:
+        self.stream.close()
+
+
+class MultiWriter:
+    """A minimal, print()-compatible file-like object that fans writes out
+    to multiple underlying streams (e.g. real stdout + a saved log file)."""
+
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, data) -> None:
+        for s in self.streams:
+            s.write(data)
+
+    def flush(self) -> None:
+        for s in self.streams:
+            s.flush()
+
+
+def resolve_usbpcap_device(device: str) -> str:
+    """Accepts either a bare index ('1') or a full device path
+    ('\\\\.\\USBPcap1') and returns the full device path USBPcapCMD.exe
+    expects."""
+    device = device.strip()
+    if device.isdigit():
+        return f"\\\\.\\USBPcap{device}"
+    return device
+
+
+def list_usbpcap_devices(usbpcap_exe: str) -> None:
+    """Runs USBPcapCMD.exe with no arguments, which prints its interactive
+    device list to stdout, and relays that output to the console."""
+    try:
+        result = subprocess.run([usbpcap_exe], input=b"\n", capture_output=True, timeout=10)
+    except FileNotFoundError:
+        sys.stderr.write(f"[!] Could not find USBPcapCMD.exe at: {usbpcap_exe}\n")
+        sys.exit(1)
+    except subprocess.TimeoutExpired as e:
+        # USBPcapCMD.exe waits on stdin for a selection; we already fed it a
+        # newline above, but if it still hangs just show whatever it printed.
+        sys.stdout.write((e.stdout or b"").decode(errors="replace"))
+        sys.stderr.write((e.stderr or b"").decode(errors="replace"))
+        return
+    sys.stdout.write(result.stdout.decode(errors="replace"))
+    sys.stderr.write(result.stderr.decode(errors="replace"))
+
+
+def start_usbpcap_capture(usbpcap_exe: str, device_path: str) -> subprocess.Popen:
+    """Launches USBPcapCMD.exe internally, capturing the live pcap stream on
+    its stdout pipe. Its stderr is drained on a background thread so any
+    warnings/errors it prints don't block the process or get lost."""
+    try:
+        proc = subprocess.Popen(
+            [usbpcap_exe, "-d", device_path, "-A", "-o", "-"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        sys.stderr.write(f"[!] Could not find USBPcapCMD.exe at: {usbpcap_exe}\n")
+        sys.exit(1)
+
+    def _drain_stderr():
+        for line in iter(proc.stderr.readline, b""):
+            sys.stderr.write("[USBPcapCMD] " + line.decode(errors="replace"))
+        proc.stderr.close()
+
+    threading.Thread(target=_drain_stderr, daemon=True).start()
+    return proc
 
 
 class PcapReader:
@@ -555,7 +662,35 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Streaming Niimbot USB protocol analyzer for USBPcap captures."
     )
-    parser.add_argument("-f", "--file", help="Read from a saved .pcap file instead of stdin.")
+    parser.add_argument("-f", "--file", help="Read from a saved .pcap file instead of live capture.")
+    parser.add_argument(
+        "--live", action="store_true",
+        help="Capture live by launching USBPcapCMD.exe internally (Windows, elevated shell). "
+             "This is the default mode when -f/--file is not given."
+    )
+    parser.add_argument(
+        "--device", default="1",
+        help="USBPcap device to capture from: either an index (e.g. '1', meaning "
+             "\\\\.\\USBPcap1) or a full device path. Default: 1."
+    )
+    parser.add_argument(
+        "--usbpcap-exe", default=USBPCAP_CMD_DEFAULT_PATH,
+        help=f"Path to USBPcapCMD.exe. Default: {USBPCAP_CMD_DEFAULT_PATH}"
+    )
+    parser.add_argument(
+        "--list-devices", action="store_true",
+        help="Run USBPcapCMD.exe to list available capture devices, then exit."
+    )
+    parser.add_argument(
+        "--save-pcap", default=None,
+        help="Also write a copy of the raw captured pcap bytes to this file "
+             "(works with both --live and -f)."
+    )
+    parser.add_argument(
+        "--save-decoded", default=None,
+        help="Also write a copy of the decoded text log to this file, in "
+             "addition to printing it to stdout."
+    )
     parser.add_argument(
         "--exclude", default="",
         help="Comma-separated list of command names or numeric IDs to hide "
@@ -601,10 +736,30 @@ def main() -> None:
     else:
         sys.stderr.write("[*] Print-packet truncation disabled — showing every packet.\n")
 
+    if args.list_devices:
+        list_usbpcap_devices(args.usbpcap_exe)
+        return
+
+    usbpcap_proc: Optional[subprocess.Popen] = None
+    pcap_save_file = None
+    decoded_save_file = None
+    orig_stdout = sys.stdout
+
     if args.file:
         stream = open(args.file, "rb")
     else:
-        stream = sys.stdin.buffer
+        device_path = resolve_usbpcap_device(args.device)
+        sys.stderr.write(f"[*] Launching USBPcapCMD.exe on device {device_path} ...\n")
+        usbpcap_proc = start_usbpcap_capture(args.usbpcap_exe, device_path)
+        stream = usbpcap_proc.stdout
+
+    if args.save_pcap:
+        pcap_save_file = open(args.save_pcap, "wb")
+        stream = TeeStream(stream, pcap_save_file)
+
+    if args.save_decoded:
+        decoded_save_file = open(args.save_decoded, "w", encoding="utf-8")
+        sys.stdout = MultiWriter(orig_stdout, decoded_save_file)
 
     try:
         reader = PcapReader(stream)
@@ -647,8 +802,19 @@ def main() -> None:
     finally:
         if collapser is not None:
             collapser.flush()
+        sys.stdout = orig_stdout
         if args.file:
             stream.close()
+        if usbpcap_proc is not None:
+            usbpcap_proc.terminate()
+            try:
+                usbpcap_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                usbpcap_proc.kill()
+        if pcap_save_file is not None:
+            pcap_save_file.close()
+        if decoded_save_file is not None:
+            decoded_save_file.close()
 
 
 if __name__ == "__main__":
